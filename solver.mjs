@@ -1,4 +1,6 @@
 import { Cube } from './cube.mjs';
+import { cubeViews } from './frames.mjs';
+import { buildSubgroupDistance } from './subgroup-distance.mjs';
 
 const full = Array.from({ length: 18 }, (_, i) => i);
 const phaseTwo = full.filter(m => m < 3 || (m >= 9 && m < 12) || m % 3 === 1);
@@ -48,7 +50,7 @@ function orientationTable(base, length, permutation, delta) {
   return table;
 }
 
-function occupancyTable(length, offset, solvedMask, moves) {
+function occupancyTable(length, solvedMask, moves) {
   const masks = [solvedMask];
   for (let mask = 0; mask < 1 << length; mask++) {
     if (bits[mask] === bits[solvedMask] && mask !== solvedMask) masks.push(mask);
@@ -61,7 +63,7 @@ function occupancyTable(length, offset, solvedMask, moves) {
       const permutation = turns[moves[m]].ep;
       let target = 0;
       for (let i = 0; i < length; i++) {
-        target |= ((masks[state] >>> (permutation[offset + i] - offset)) & 1) << i;
+        target |= ((masks[state] >>> permutation[i]) & 1) << i;
       }
       table[state * moves.length + m] = index[target];
     }
@@ -144,7 +146,7 @@ function shorten(moves) {
 export function createSolver() {
   const twists = orientationTable(3, 8, 'cp', 'co');
   const flips = orientationTable(2, 12, 'ep', 'eo');
-  const { index: sliceIndex, table: slices } = occupancyTable(12, 0, 0xf00, full);
+  const { index: sliceIndex, table: slices } = occupancyTable(12, 0xf00, full);
   const corners = permutationTable(8, 0, 'cp');
   const edges = permutationTable(8, 0, 'ep');
   const middle = permutationTable(4, 8, 'ep');
@@ -153,22 +155,38 @@ export function createSolver() {
   const twistFlip = distances(twists, flips, 18);
   const cornerMiddle = distances(corners, middle, 10);
   const edgeMiddle = distances(edges, middle, 10);
+  const { index: edgeGroupIndex, table: edgeGroups } = occupancyTable(8, 0x0f, phaseTwo);
+  const cornerEdgeGroup = distances(corners, edgeGroups, 10);
+  const outsideBall = buildSubgroupDistance(twists, flips, slices, sliceIndex);
 
-  return function solve(cube) {
+  function phaseOneCoordinates(cube) {
+    let mask = 0;
+    for (let i = 0; i < 12; i++) if (cube.ep[i] >= 8) mask |= 1 << i;
+    const t = orientation(cube.co, 3);
+    const f = orientation(cube.eo, 2);
+    const s = sliceIndex[mask];
+    let lower = Math.max(twistSlice[t * 495 + s], flipSlice[f * 495 + s], twistFlip[t * 2048 + f]);
+    while (lower >= 6 && lower <= 8 && outsideBall(t, f, s, lower)) lower++;
+    return { t, f, s, lower };
+  }
+
+  function search(cube, start, limit, budget) {
     const path = new Uint8Array(32);
     let best;
-    let limit = 30;
-    let budget = 6_000_000;
+    const cp = [new Uint8Array(8), new Uint8Array(8)];
+    const ep = [new Uint8Array(12), new Uint8Array(12)];
 
-    function finish(depth, remaining, c, e, s, last) {
-      if (--budget <= 0 || cornerMiddle[c * 24 + s] > remaining || edgeMiddle[e * 24 + s] > remaining) return false;
+    function finish(depth, remaining, c, e, s, group, last) {
+      if (--budget <= 0 || cornerMiddle[c * 24 + s] > remaining || edgeMiddle[e * 24 + s] > remaining ||
+          cornerEdgeGroup[c * 70 + group] > remaining) return false;
       if (remaining === 0) return true;
       const allowed = neighborsTwo[last];
       for (let i = 0; i < allowed.length; i++) {
         const m = allowed[i];
         const move = phaseTwo[m];
         path[depth] = move;
-        if (finish(depth + 1, remaining - 1, corners[c * 10 + m], edges[e * 10 + m], middle[s * 10 + m], face[move])) {
+        if (finish(depth + 1, remaining - 1, corners[c * 10 + m], edges[e * 10 + m],
+          middle[s * 10 + m], edgeGroups[group * 10 + m], face[move])) {
           return true;
         }
         if (budget <= 0) return false;
@@ -177,14 +195,25 @@ export function createSolver() {
     }
 
     function enter(depth, last) {
-      const state = cube.clone();
-      for (let i = 0; i < depth; i++) state.turn(path[i]);
-      const c = permutationRank(state.cp, 8, 0);
-      const e = permutationRank(state.ep, 8, 0);
-      const s = permutationRank(state.ep, 4, 8);
-      const lower = Math.max(cornerMiddle[c * 24 + s], edgeMiddle[e * 24 + s]);
+      cp[0].set(cube.cp);
+      ep[0].set(cube.ep);
+      for (let i = 0; i < depth; i++) {
+        const source = i & 1;
+        const target = source ^ 1;
+        const turn = turns[path[i]];
+        for (let j = 0; j < 8; j++) cp[target][j] = cp[source][turn.cp[j]];
+        for (let j = 0; j < 12; j++) ep[target][j] = ep[source][turn.ep[j]];
+      }
+      const currentEdges = ep[depth & 1];
+      const c = permutationRank(cp[depth & 1], 8, 0);
+      const e = permutationRank(currentEdges, 8, 0);
+      const s = permutationRank(currentEdges, 4, 8);
+      let groupMask = 0;
+      for (let i = 0; i < 8; i++) if (currentEdges[i] < 4) groupMask |= 1 << i;
+      const group = edgeGroupIndex[groupMask];
+      const lower = Math.max(cornerMiddle[c * 24 + s], edgeMiddle[e * 24 + s], cornerEdgeGroup[c * 70 + group]);
       for (let remaining = lower; remaining + depth < limit; remaining++) {
-        if (finish(depth, remaining, c, e, s, last)) {
+        if (finish(depth, remaining, c, e, s, group, last)) {
           best = Array.from(path.subarray(0, depth + remaining));
           limit = best.length;
           return;
@@ -196,6 +225,7 @@ export function createSolver() {
     function align(depth, remaining, t, f, s, last) {
       if (--budget <= 0 || twistSlice[t * 495 + s] > remaining ||
           flipSlice[f * 495 + s] > remaining || twistFlip[t * 2048 + f] > remaining) return;
+      if (remaining >= 6 && remaining <= 8 && outsideBall(t, f, s, remaining)) return;
       if (remaining === 0) {
         if (depth === 0 || !isPhaseTwo[path[depth - 1]]) enter(depth, last);
         return;
@@ -209,13 +239,39 @@ export function createSolver() {
       }
     }
 
-    let mask = 0;
-    for (let i = 0; i < 12; i++) if (cube.ep[i] >= 8) mask |= 1 << i;
-    const t = orientation(cube.co, 3);
-    const f = orientation(cube.eo, 2);
-    const s = sliceIndex[mask];
-    const lower = Math.max(twistSlice[t * 495 + s], flipSlice[f * 495 + s], twistFlip[t * 2048 + f]);
+    const { t, f, s, lower } = start;
     for (let depth = lower; depth < limit && budget > 0; depth++) align(0, depth, t, f, s, 6);
-    return best && shorten(best);
+    return best;
+  }
+
+  return function solve(cube) {
+    let best;
+    const views = cubeViews(cube);
+    for (const { state, restore } of views) {
+      const candidate = search(state, phaseOneCoordinates(state), best?.length ?? 30, 4_000_000);
+      if (candidate) best = shorten(restore(candidate));
+      if (best && best.length <= 14) return best;
+    }
+
+    // A left multiplication becomes an appended move in the solution.
+    // Probe alternate endings whose transformed cubes are nearest the subgroup.
+    const alternates = [];
+    for (const { state, restore } of views) {
+      for (const move of full) {
+        if (isPhaseTwo[move]) continue;
+        const transformed = turns[move].clone().cornerMultiply(state).edgeMultiply(state);
+        alternates.push({ state: transformed, restore, move, start: phaseOneCoordinates(transformed) });
+      }
+    }
+    alternates.sort((a, b) => a.start.lower - b.start.lower);
+    for (const { state, restore, move, start } of alternates.slice(0, 12)) {
+      const candidate = search(state, start, best?.length ?? 29, 420_000);
+      if (candidate) {
+        const shorter = shorten(restore([...candidate, move]));
+        if (!best || shorter.length < best.length) best = shorter;
+      }
+      if (best && best.length <= 14) break;
+    }
+    return best;
   };
 }
