@@ -7,6 +7,11 @@ const phaseTwo = full.filter(m => m < 3 || (m >= 9 && m < 12) || m % 3 === 1);
 const turns = full.map(m => new Cube().turn(m));
 const face = full.map(m => Math.floor(m / 3));
 const isPhaseTwo = full.map(m => phaseTwo.includes(m));
+const phaseOneDiameter = 12;
+const phaseTwoDiameter = 18;
+const phaseTwoProbeBudget = 50_000;
+const viewBudget = 4_000_000;
+const alternateBudget = 420_000;
 const factorial = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
 const bits = new Uint8Array(4096);
 for (let i = 1; i < bits.length; i++) bits[i] = bits[i >>> 1] + (i & 1);
@@ -170,7 +175,7 @@ export function createSolver() {
     return { t, f, s, lower };
   }
 
-  function search(cube, start, limit, budget) {
+  function search(cube, start, limit, budget, firstSolution = false) {
     const path = new Uint8Array(32);
     let best;
     const cp = [new Uint8Array(8), new Uint8Array(8)];
@@ -212,14 +217,18 @@ export function createSolver() {
       for (let i = 0; i < 8; i++) if (currentEdges[i] < 4) groupMask |= 1 << i;
       const group = edgeGroupIndex[groupMask];
       const lower = Math.max(cornerMiddle[c * 24 + s], edgeMiddle[e * 24 + s], cornerEdgeGroup[c * 70 + group]);
-      for (let remaining = lower; remaining + depth < limit; remaining++) {
+      const sharedBudget = budget;
+      const allowance = firstSolution ? Infinity : Math.min(sharedBudget, phaseTwoProbeBudget);
+      budget = allowance;
+      const maxRemaining = firstSolution ? phaseTwoDiameter : limit - depth - 1;
+      for (let remaining = lower; remaining <= maxRemaining && budget > 0; remaining++) {
         if (finish(depth, remaining, c, e, s, group, last)) {
           best = Array.from(path.subarray(0, depth + remaining));
-          limit = best.length;
-          return;
+          limit = firstSolution ? 0 : best.length;
+          break;
         }
-        if (budget <= 0) return;
       }
+      if (!firstSolution) budget = sharedBudget - (allowance - budget);
     }
 
     function align(depth, remaining, t, f, s, last) {
@@ -227,7 +236,8 @@ export function createSolver() {
           flipSlice[f * 495 + s] > remaining || twistFlip[t * 2048 + f] > remaining) return;
       if (remaining >= 6 && remaining <= 8 && outsideBall(t, f, s, remaining)) return;
       if (remaining === 0) {
-        if (depth === 0 || !isPhaseTwo[path[depth - 1]]) enter(depth, last);
+        if (firstSolution) enter(depth, 6);
+        else if (depth === 0 || !isPhaseTwo[path[depth - 1]]) enter(depth, last);
         return;
       }
       const allowed = neighborsOne[last];
@@ -244,13 +254,20 @@ export function createSolver() {
     return best;
   }
 
-  return function solve(cube) {
-    let best;
+  function findFirst(cube) {
+    // The subgroup is at most 12 moves away, and every state in it is within 18 moves of solved.
+    // Search those finite depth ranges to completion, with the phase-two face order starting fresh.
+    const candidate = search(cube, phaseOneCoordinates(cube), phaseOneDiameter + 1, Infinity, true);
+    return candidate && shorten(candidate);
+  }
+
+  function improve(cube, best) {
+    if (best.length <= 14) return best;
     const views = cubeViews(cube);
     for (const { state, restore } of views) {
-      const candidate = search(state, phaseOneCoordinates(state), best?.length ?? 30, 4_000_000);
+      const candidate = search(state, phaseOneCoordinates(state), best.length, viewBudget);
       if (candidate) best = shorten(restore(candidate));
-      if (best && best.length <= 14) return best;
+      if (best.length <= 14) return best;
     }
 
     // A left multiplication becomes an appended move in the solution.
@@ -265,13 +282,15 @@ export function createSolver() {
     }
     alternates.sort((a, b) => a.start.lower - b.start.lower);
     for (const { state, restore, move, start } of alternates.slice(0, 12)) {
-      const candidate = search(state, start, best?.length ?? 29, 420_000);
+      const candidate = search(state, start, best.length, alternateBudget);
       if (candidate) {
         const shorter = shorten(restore([...candidate, move]));
-        if (!best || shorter.length < best.length) best = shorter;
+        if (shorter.length < best.length) best = shorter;
       }
-      if (best && best.length <= 14) break;
+      if (best.length <= 14) break;
     }
     return best;
-  };
+  }
+
+  return { findFirst, improve };
 }
